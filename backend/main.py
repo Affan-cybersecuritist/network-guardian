@@ -282,7 +282,7 @@ def score_rows(df: pd.DataFrame):
             )
         if is_beacon:
             reasons.append(
-                f"beaconing: {int(beacon_score)} connections from {src_ip} to {row.get('_dst_ip', 'the same host')} "
+                f"beaconing: {int(beacon_score)} connections to the same host and port "
                 f"at near-constant intervals and sizes, a pattern typical of command-and-control check-ins"
             )
         if is_bruteforce:

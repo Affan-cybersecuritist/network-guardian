@@ -295,6 +295,8 @@ def compute_beacon_scores(conns):
     """
     groups = {}
     for key, c in conns.items():
+        if c["dst_port"] in AUTH_PORTS:  # regular login attempts are brute force, reported by that detector
+            continue
         groups.setdefault((c["src_ip"], c["dst_ip"], c["dst_port"], key[4]), []).append((c["start_time"], c["src_bytes"] + c["dst_bytes"], key))
     scores = {}
     for series in groups.values():
