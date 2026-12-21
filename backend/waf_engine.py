@@ -12,6 +12,7 @@ Detects:
 - Rate limit abuse
 """
 import re
+from urllib.parse import unquote_plus
 from typing import Dict, List, Optional, Tuple
 
 # SQL Injection patterns
@@ -47,8 +48,8 @@ COMMAND_INJECTION_PATTERNS = [
     r";\s*rm\s+-rf",
     r";\s*cat\s+/etc",
     r";\s*whoami",
-    r";\s*id",
-    r"|\s*nc\s+-l",
+    r";\s*id\b",
+    r"\|\s*nc\s+-l",
     r"`\s*whoami",
     r"\$\(.*whoami",
     r"bash\s+-i",
@@ -210,22 +211,25 @@ def analyze_http_request(
         "block": False
     }
 
+    # Injection payloads usually ride in the query string, not only the body, and are URL-encoded.
+    payload = unquote_plus(url) + "\n" + http_body
+
     # Check 1: SQL Injection
-    is_sqli, sqli_msg = detect_sql_injection(http_body)
+    is_sqli, sqli_msg = detect_sql_injection(payload)
     if is_sqli:
         analysis["risk_score"] += 80
         analysis["attacks_detected"].append("SQL Injection")
         analysis["evidence"].append(sqli_msg)
 
     # Check 2: XSS
-    is_xss, xss_msg = detect_xss(http_body)
+    is_xss, xss_msg = detect_xss(payload)
     if is_xss:
         analysis["risk_score"] += 70
         analysis["attacks_detected"].append("XSS")
         analysis["evidence"].append(xss_msg)
 
     # Check 3: Command Injection
-    is_cmd, cmd_msg = detect_command_injection(http_body)
+    is_cmd, cmd_msg = detect_command_injection(payload)
     if is_cmd:
         analysis["risk_score"] += 85
         analysis["attacks_detected"].append("Command Injection")
@@ -239,7 +243,7 @@ def analyze_http_request(
         analysis["evidence"].append(path_msg)
 
     # Check 5: XXE
-    is_xxe, xxe_msg = detect_xxe_injection(http_body)
+    is_xxe, xxe_msg = detect_xxe_injection(payload)
     if is_xxe:
         analysis["risk_score"] += 75
         analysis["attacks_detected"].append("XXE Injection")
