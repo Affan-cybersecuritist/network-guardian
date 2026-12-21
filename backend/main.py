@@ -10,6 +10,9 @@ Serves the Isolation Forest anomaly detector. Exposes:
 import sys
 import os
 import uuid
+import hmac
+import json
+import tempfile
 import random
 import asyncio
 import joblib
@@ -17,7 +20,7 @@ import numpy as np
 import pandas as pd
 import shap
 import requests
-from fastapi import FastAPI, HTTPException, Query, UploadFile, File, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Query, UploadFile, File, WebSocket, WebSocketDisconnect, Depends, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -53,12 +56,27 @@ DATA_DIR = os.path.join(PROJECT_ROOT, "data")
 IS_CLOUD_DEPLOYMENT = bool(os.environ.get("RENDER") or os.environ.get("IS_CLOUD_DEPLOYMENT"))
 
 app = FastAPI(title="Network Guardian API")
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+# The dashboard is served from this same origin, so cross-origin access is off
+# unless you opt in: NG_CORS_ORIGINS="https://a.example,https://b.example".
+_cors = [o.strip() for o in os.environ.get("NG_CORS_ORIGINS", "").split(",") if o.strip()]
+if _cors:
+    app.add_middleware(CORSMiddleware, allow_origins=_cors, allow_methods=["*"], allow_headers=["*"])
+
+ADMIN_KEY = os.environ.get("NG_API_KEY", "")
+
+
+def require_admin(request: Request):
+    """Gate for endpoints that change state or touch the host (firewall, capture, settings).
+
+    NG_API_KEY set  -> caller must send it as `X-API-Key`.
+    NG_API_KEY unset -> only loopback callers; a hosted demo therefore exposes none of these.
+    """
+    if ADMIN_KEY:
+        if hmac.compare_digest(request.headers.get("x-api-key", ""), ADMIN_KEY):
+            return
+        raise HTTPException(status_code=401, detail="missing or wrong X-API-Key")
+    if (request.client.host if request.client else "") not in ("127.0.0.1", "::1", "localhost"):
+        raise HTTPException(status_code=403, detail="admin endpoints are loopback-only; set NG_API_KEY to enable remote use")
 
 # --- Load model + preprocessing artifacts once at startup ---
 model = joblib.load(f"{MODEL_DIR}/isolation_forest.joblib")
@@ -241,7 +259,8 @@ def score_rows(df: pd.DataFrame):
             http_body = row.get("_http_body", "")
             http_headers = row.get("_http_headers", {})
             http_method = row.get("_http_method", "GET")
-            if http_body or http_method:
+            # Only inspect when a request was actually captured; an empty request is not evidence of anything.
+            if http_body or row.get("_http_url"):
                 waf_result = waf_engine.analyze_http_request(
                     url=row.get("_http_url", "/"),
                     http_method=http_method,
@@ -295,7 +314,7 @@ def score_rows(df: pd.DataFrame):
 
         alert_data = {
             "risk_score": round(risk_i, 1),
-            "flagged": bool(is_attack[i]) or is_bruteforce or is_known_malicious or (waf_result and waf_result.get("block")),
+            "flagged": bool(bool(is_attack[i]) or is_bruteforce or is_known_malicious or (waf_result and waf_result.get("block"))),
             "true_label": row.get("label", None),
             "protocol_type": row.get("protocol_type", None),
             "service": row.get("service", None),
@@ -457,7 +476,7 @@ class LiveStartRequest(BaseModel):
     bpf_filter: Optional[str] = Field(default=None, description="Optional BPF filter, e.g. 'tcp'")
 
 
-@app.post("/live/start")
+@app.post("/live/start", dependencies=[Depends(require_admin)])
 def live_start(req: LiveStartRequest):
     try:
         live_capture.start(interface=req.interface, bpf_filter=req.bpf_filter)
@@ -466,7 +485,7 @@ def live_start(req: LiveStartRequest):
     return live_capture.status()
 
 
-@app.post("/live/stop")
+@app.post("/live/stop", dependencies=[Depends(require_admin)])
 def live_stop():
     live_capture.stop()
     return live_capture.status()
@@ -512,7 +531,7 @@ def get_alert_stats():
     return db_store.get_stats()
 
 
-@app.delete("/alerts")
+@app.delete("/alerts", dependencies=[Depends(require_admin)])
 def clear_alerts():
     db_store.clear_all()
     return {"status": "cleared"}
@@ -523,7 +542,7 @@ class BlockIpRequest(BaseModel):
     reason: Optional[str] = None
 
 
-@app.post("/firewall/block")
+@app.post("/firewall/block", dependencies=[Depends(require_admin)])
 def firewall_block(req: BlockIpRequest):
     """
     Adds a Windows Firewall rule blocking inbound traffic from this IP.
@@ -540,7 +559,7 @@ def firewall_block(req: BlockIpRequest):
     return result
 
 
-@app.post("/firewall/unblock")
+@app.post("/firewall/unblock", dependencies=[Depends(require_admin)])
 def firewall_unblock(req: BlockIpRequest):
     try:
         result = firewall.unblock_ip(req.ip)
@@ -560,7 +579,7 @@ class WebhookSettings(BaseModel):
     enabled: bool = False
 
 
-@app.get("/settings/webhook")
+@app.get("/settings/webhook", dependencies=[Depends(require_admin)])
 def get_webhook_settings():
     return {
         "url": db_store.get_setting("webhook_url", ""),
@@ -568,7 +587,7 @@ def get_webhook_settings():
     }
 
 
-@app.post("/settings/webhook")
+@app.post("/settings/webhook", dependencies=[Depends(require_admin)])
 def set_webhook_settings(req: WebhookSettings):
     if req.url and not (req.url.startswith("http://") or req.url.startswith("https://")):
         raise HTTPException(status_code=400, detail="Webhook URL must start with http:// or https://")
@@ -577,7 +596,7 @@ def set_webhook_settings(req: WebhookSettings):
     return {"status": "saved"}
 
 
-@app.post("/settings/webhook/test")
+@app.post("/settings/webhook/test", dependencies=[Depends(require_admin)])
 def test_webhook_settings(req: WebhookSettings):
     """Fires one test payload immediately, using the URL passed in (not necessarily
     saved yet) -- so the user can verify it works before enabling it for real."""
@@ -662,7 +681,7 @@ async def analyze_pcap(file: UploadFile = File(...)):
     if not (file.filename.endswith(".pcap") or file.filename.endswith(".pcapng")):
         raise HTTPException(status_code=400, detail="File must be .pcap or .pcapng")
 
-    tmp_path = f"/tmp/{uuid.uuid4().hex}.pcap"
+    tmp_path = os.path.join(tempfile.gettempdir(), f"{uuid.uuid4().hex}.pcap")
     try:
         content = await file.read()
         if len(content) > 50 * 1024 * 1024:

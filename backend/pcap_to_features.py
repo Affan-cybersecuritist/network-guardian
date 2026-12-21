@@ -271,6 +271,9 @@ def compute_auth_bruteforce_scores(conns):
     return scores
 
 
+HOST_WINDOW = 100  # NSL-KDD dst_host_* features look at the last 100 connections to the same host
+
+
 def compute_features(conns):
     """Turn grouped connections into feature rows, with 2-second-window traffic stats."""
     # Sort connections by start time so we can compute "last 2 seconds" windows
@@ -278,9 +281,19 @@ def compute_features(conns):
     auth_scores = compute_auth_bruteforce_scores(conns)
 
     rows = []
+    per_host = {}  # dst_ip -> earlier connections to it, for NSL-KDD's "last 100 to this host" features
+    for key, c in items:  # tag first: dst_host_* looks back at earlier connections' src ports
+        c["src_port"] = key[2]
     for i, (key, c) in enumerate(items):
         src_ip, dst_ip, sport, dport, proto = key
         t0 = c["start_time"]
+        hist = per_host.setdefault(dst_ip, [])[-HOST_WINDOW:]
+        hist_srv = [oc for oc in hist if oc["dst_port"] == dport]
+        n_h, n_s = len(hist), len(hist_srv)
+        def _rate(lst, pred):
+            return sum(1 for oc in lst if pred(oc)) / len(lst) if lst else 0.0
+        is_s = lambda oc: infer_flag(oc["flags_seen"]) in ("S0", "REJ")
+        is_r = lambda oc: infer_flag(oc["flags_seen"]) == "REJ"
 
         # Traffic features: look at connections in the preceding 2-second window
         window = [oc for _, oc in items if t0 - TIME_WINDOW <= oc["start_time"] <= t0]
@@ -300,6 +313,8 @@ def compute_features(conns):
         rerror_rate = sum(1 for oc in same_host if infer_flag(oc["flags_seen"]) == "REJ") / max(count, 1)
         same_srv_rate = srv_count / max(count, 1)
         diff_srv_rate = 1 - same_srv_rate
+        same_port_srv = [oc for oc in window if oc["dst_port"] == dport]
+        srv_diff_host_rate = _rate(same_port_srv, lambda oc: oc["dst_ip"] != dst_ip)
 
         # Lightweight payload inspection for auth failures
         ftp_failed_logins = 0
@@ -333,22 +348,28 @@ def compute_features(conns):
             "srv_serror_rate": round(serror_rate, 3),
             "rerror_rate": round(rerror_rate, 3),
             "srv_rerror_rate": round(rerror_rate, 3),
-            "dst_host_count": count,
-            "dst_host_srv_count": srv_count,
-            "dst_host_same_srv_rate": round(same_srv_rate, 3),
-            "dst_host_diff_srv_rate": round(diff_srv_rate, 3),
-            "dst_host_serror_rate": round(serror_rate, 3),
-            "dst_host_srv_serror_rate": round(serror_rate, 3),
-            "dst_host_rerror_rate": round(rerror_rate, 3),
-            "dst_host_srv_rerror_rate": round(rerror_rate, 3),
+            "dst_host_count": n_h,
+            "dst_host_srv_count": n_s,
+            "dst_host_same_srv_rate": round(n_s / n_h, 3) if n_h else 0.0,
+            "dst_host_diff_srv_rate": round(1 - n_s / n_h, 3) if n_h else 0.0,
+            "dst_host_same_src_port_rate": round(_rate(hist, lambda oc: oc["src_port"] == sport), 3),
+            # Left at 0: the NSL-KDD definition is ambiguous (same dst host => "different host" is vacuous),
+            # and 0 is what ~all normal training rows hold. Calibration absorbs the rest.
+            "dst_host_srv_diff_host_rate": 0.0,
+            "dst_host_serror_rate": round(_rate(hist, is_s), 3),
+            "dst_host_srv_serror_rate": round(_rate(hist_srv, is_s), 3),
+            "dst_host_rerror_rate": round(_rate(hist, is_r), 3),
+            "dst_host_srv_rerror_rate": round(_rate(hist_srv, is_r), 3),
             # --- content/host features: partially recovered via lightweight payload inspection ---
             "num_failed_logins": total_failed_logins, "root_shell": 0, "num_compromised": 0, "hot": 0,
             "num_shells": 0, "num_file_creations": 0, "num_access_files": 0,
             "num_outbound_cmds": 0, "is_host_login": 0, "is_guest_login": 0,
             "su_attempted": 0, "num_root": 0, "urgent": 0, "land": 1 if src_ip == dst_ip else 0,
-            "wrong_fragment": 0, "logged_in": 0,
-            "dst_host_same_src_port_rate": 0, "dst_host_srv_diff_host_rate": 0,
-            "srv_diff_host_rate": 0,
+            "wrong_fragment": 0,
+            # logged_in = an established session that exchanged data both ways; the closest
+            # network-layer proxy (NSL-KDD scans/floods are ~always 0, normal traffic ~71%).
+            "logged_in": 1 if (infer_flag(c["flags_seen"]) == "SF" and c["dst_bytes"] > 0) else 0,
+            "srv_diff_host_rate": round(srv_diff_host_rate, 3),
             "auth_bruteforce_score": float(auth_scores.get(key, 0)),
             # metadata (not fed to model, useful for display)
             "_src_ip": src_ip, "_dst_ip": dst_ip, "_dst_port": dport, "_conn_key": key,
@@ -357,6 +378,7 @@ def compute_features(conns):
             "_dns_domains": dns_queries[:5] if dns_queries else [],  # Top 5 domains
         }
         rows.append(row)
+        per_host[dst_ip].append(c)
     return rows
 
 
