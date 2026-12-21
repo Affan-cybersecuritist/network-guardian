@@ -54,7 +54,7 @@ measured. They were removed; they remain in git history if you want them back.
 pushes them through the same pcap -> features -> model path as `/analyze-pcap`, and writes
 [docs/DETECTION_MATRIX.md](docs/DETECTION_MATRIX.md). It is synthetic traffic, so it shows whether
 the pipeline notices these shapes, not production accuracy. It also shows where the model is blind:
-a tiny, regular C2-style beacon over completed connections looks normal to a per-connection detector.
+a tiny, regular C2-style beacon looks normal to the per-connection model, so a separate per-host timing check (`beacon_score`) covers it, at the cost of also flagging fixed-size monitoring pings.
 
 The lab is also what found two bugs that had made the HTTP path useless: a WAF regex with an
 unescaped `|` that matched every request, and a WAF that never looked at the query string.
@@ -218,6 +218,6 @@ A few layers now sit on top of the Isolation Forest, all visible in the dashboar
 ## Next steps to extend this
 
 - Swap Isolation Forest for an autoencoder to compare performance
-- Longer-horizon features (per-host timing regularity) to catch beaconing, the blind spot in the matrix
+- Harder beacon evasion (jitter above ~30%) needs frequency-domain or multi-host correlation checks
 - Evaluate on a second dataset (UNSW-NB15 / CICIDS) to measure the NSL-KDD domain gap
 - Real firewall auto-blocking currently requires local Windows Administrator — a Linux/iptables equivalent would let it run unattended on a real network sensor

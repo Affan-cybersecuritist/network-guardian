@@ -74,3 +74,19 @@ def test_dst_host_features_use_last_100_connections_to_host():
     rows = compute_features(extract_connections(os.path.join(ROOT, "data", "test_traffic.pcap")))
     assert max(r["dst_host_count"] for r in rows) <= 100
     assert any(r["dst_host_count"] > r["count"] for r in rows)  # no longer just the 2-second count
+
+
+def _series(times, sizes):
+    return {("10.0.0.7", "203.0.113.5", 50000 + i, 443, "tcp"): {
+        "src_ip": "10.0.0.7", "dst_ip": "203.0.113.5", "dst_port": 443,
+        "start_time": t, "src_bytes": b, "dst_bytes": 0} for i, (t, b) in enumerate(zip(times, sizes))}
+
+
+def test_beacon_needs_regular_gaps_and_sizes():
+    from pcap_to_features import compute_beacon_scores
+    assert len(compute_beacon_scores(_series([i * 30 for i in range(10)], [64] * 10))) == 10
+    assert len(compute_beacon_scores(_series([sum(([24, 36] * 5)[:i]) for i in range(10)], [64, 70] * 5))) == 10  # jitter ok
+    assert compute_beacon_scores(_series([0, 5, 70, 71, 200, 260, 261, 400, 500, 600], [64] * 10)) == {}  # irregular gaps
+    assert compute_beacon_scores(_series([i * 30 for i in range(10)], [50, 4000] * 5)) == {}               # irregular sizes
+    assert compute_beacon_scores(_series([i * 0.1 for i in range(50)], [64] * 50)) == {}                    # burst, not a beacon
+    assert compute_beacon_scores(_series([i * 30 for i in range(5)], [64] * 5)) == {}                       # too few

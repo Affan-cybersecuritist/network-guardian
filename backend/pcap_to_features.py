@@ -274,11 +274,45 @@ def compute_auth_bruteforce_scores(conns):
 HOST_WINDOW = 100  # NSL-KDD dst_host_* features look at the last 100 connections to the same host
 
 
+BEACON_MIN_CONNS = 8       # fewer repeats than this is not a pattern
+BEACON_MIN_INTERVAL = 2.0  # faster than this is a burst (scan/flood), handled by the other detectors
+BEACON_MAX_CV = 0.3        # std/mean of the gaps AND of connection sizes; real C2 jitters ~10-25%
+
+
+def _cv(xs):
+    m = sum(xs) / len(xs)
+    return (sum((x - m) ** 2 for x in xs) / len(xs)) ** 0.5 / m if m > 0 else float("inf")
+
+
+def compute_beacon_scores(conns):
+    """Flag hosts that call the same destination on a clock with a fixed-size exchange.
+
+    Each connection looks normal on its own, so this is a per-(src, dst, port) series check:
+    >= BEACON_MIN_CONNS connections whose start-time gaps AND byte totals both have low
+    coefficient of variation. Returns {conn_key: n_connections} for connections in a beaconing
+    series. Known false positives: NTP, health checks and fixed-size pollers, which behave the same.
+    Live capture only keeps ~65s of packets, so slow beacons need a pcap or a longer buffer.
+    """
+    groups = {}
+    for key, c in conns.items():
+        groups.setdefault((c["src_ip"], c["dst_ip"], c["dst_port"], key[4]), []).append((c["start_time"], c["src_bytes"] + c["dst_bytes"], key))
+    scores = {}
+    for series in groups.values():
+        if len(series) < BEACON_MIN_CONNS:
+            continue
+        series.sort()
+        gaps = [b[0] - a[0] for a, b in zip(series, series[1:])]
+        if sum(gaps) / len(gaps) >= BEACON_MIN_INTERVAL and _cv(gaps) <= BEACON_MAX_CV and _cv([x[1] for x in series]) <= BEACON_MAX_CV:
+            scores.update({k: len(series) for _, _, k in series})
+    return scores
+
+
 def compute_features(conns):
     """Turn grouped connections into feature rows, with 2-second-window traffic stats."""
     # Sort connections by start time so we can compute "last 2 seconds" windows
     items = sorted(conns.items(), key=lambda kv: kv[1]["start_time"])
     auth_scores = compute_auth_bruteforce_scores(conns)
+    beacon_scores = compute_beacon_scores(conns)
 
     rows = []
     per_host = {}  # dst_ip -> earlier connections to it, for NSL-KDD's "last 100 to this host" features
@@ -371,6 +405,7 @@ def compute_features(conns):
             "logged_in": 1 if (infer_flag(c["flags_seen"]) == "SF" and c["dst_bytes"] > 0) else 0,
             "srv_diff_host_rate": round(srv_diff_host_rate, 3),
             "auth_bruteforce_score": float(auth_scores.get(key, 0)),
+            "beacon_score": float(beacon_scores.get(key, 0)),
             # metadata (not fed to model, useful for display)
             "_src_ip": src_ip, "_dst_ip": dst_ip, "_dst_port": dport, "_conn_key": key,
             "_http_failures": http_failed_logins,

@@ -22,6 +22,7 @@ import main as ng  # noqa: E402  (loads the model once)
 from pcap_to_features import compute_features, extract_connections  # noqa: E402
 
 VICTIM, ATTACKER = "192.0.2.50", "203.0.113.66"
+BEACONER, HEALTHCHECK = "10.0.0.77", "10.0.0.99"  # outside the 10.0.0.5-9 benign client range so labels stay clean
 
 
 class Cap:
@@ -65,6 +66,8 @@ def benign(cap, rng, t0=1000.0, sessions=None):
     for i in range(sessions or rng.randint(150, 200)):
         host, port = rng.choice([("93.184.216.34", 443), ("192.0.2.10", 80), ("198.51.100.7", 443), ("192.0.2.25", 8080)])
         t = cap.hs(f"10.0.0.{rng.randint(5, 9)}", host, 20000 + i, port, t, n=rng.randint(2, 6), size=rng.choice([200, 400, 800])) + rng.uniform(.2, 1.5)
+    for i in range(10):  # a mail client polling roughly every minute, with human-ish variety
+        cap.hs("10.0.0.8", "198.51.100.99", 31000 + i, 993, t0 + 5 + i * 60 * rng.uniform(.6, 1.4), n=rng.randint(1, 6), size=rng.choice([150, 600, 1500, 3000]))
     return t
 
 
@@ -84,7 +87,16 @@ def ssh_bruteforce_slow(cap, rng, t):     # evasion: one guess every 15s, outsid
     for i in range(12): cap.fail_login(ATTACKER, VICTIM, 50000 + i, 22, t + i * 15)
 
 def c2_beacon(cap, rng, t):               # evasion: tiny, regular, fully normal-looking connections
-    for i in range(15): cap.hs("10.0.0.7", ATTACKER, 52000 + i, 443, t + i * 30, n=1, size=64)
+    for i in range(15): cap.hs(BEACONER, ATTACKER, 52000 + i, 443, t + i * 30, n=1, size=64)
+
+def c2_beacon_jitter(cap, rng, t):        # 30s +/-25% timing, +/-20% size, like real implants
+    at = t
+    for i in range(15):
+        cap.hs(BEACONER, ATTACKER, 52000 + i, 443, at, n=1, size=int(64 * rng.uniform(.8, 1.2)))
+        at += 30 * rng.uniform(.75, 1.25)
+
+def health_check(cap, rng, t):            # benign look-alike: fixed-size monitor ping, same shape as a beacon
+    for i in range(15): cap.hs(HEALTHCHECK, "192.0.2.200", 53000 + i, 443, t + i * 30, n=1, size=64)
 
 SCENARIOS = [  # name, builder, attacker ip, is_evasion
     ("Port scan (fast)", port_scan_fast, ATTACKER, False),
@@ -92,7 +104,9 @@ SCENARIOS = [  # name, builder, attacker ip, is_evasion
     ("SSH brute force (2s apart)", ssh_bruteforce, ATTACKER, False),
     ("Port scan (slow, 1 probe/4s)", port_scan_slow, ATTACKER, True),
     ("SSH brute force (slow, 1 guess/15s)", ssh_bruteforce_slow, ATTACKER, True),
-    ("C2 beacon (looks like normal HTTPS)", c2_beacon, "10.0.0.7", True),
+    ("C2 beacon (exact 30s, fixed size)", c2_beacon, BEACONER, True),
+    ("C2 beacon (jittered timing and size)", c2_beacon_jitter, BEACONER, True),
+    ("Benign fixed-size health check (known false positive)", health_check, HEALTHCHECK, "benign"),
 ]
 
 
@@ -139,9 +153,10 @@ def to_markdown(o, seeds):
     for k, v in o.items():
         if k == "benign": continue
         f, t, c, n, ev = v
-        L.append(f"| {k} | {f}/{t} ({f / max(t, 1):.0%}) | {c}/{n} runs | {'evasion' if ev else 'baseline'} |")
-    L += ["", "Rows marked evasion try to stay inside the 2-second / 60-second windows the features use. The slow scan and slow brute force are still caught, because each probe is individually a failed connection (S0/RST) that looks anomalous on its own. "
-          "The beacon is the real blind spot: tiny, regular, fully completed HTTPS-like connections look like normal traffic to a per-connection model. Catching it needs a per-host timing feature (inter-connection regularity), not a threshold change."]
+        L.append(f"| {k} | {f}/{t} ({f / max(t, 1):.0%}) | {c}/{n} runs | {ev if isinstance(ev, str) else 'evasion' if ev else 'baseline'} |")
+    L += ["", "Evasion rows try to stay inside the 2-second / 60-second windows the per-connection model uses. Slow scans and slow brute force are still caught because each probe is individually a failed connection.",
+          "Beacons are caught by a separate per-host timing check (`compute_beacon_scores`): at least 8 connections to one host:port whose gaps and sizes both vary by under 30%. "
+          "The price is the last row: anything just as regular and fixed-size (monitoring pings, NTP) looks identical to a beacon. The mail poller in the benign background varies in timing and size, so it passes."]
     return "\n".join(L) + "\n"
 
 

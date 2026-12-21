@@ -165,6 +165,7 @@ class TrafficRow(BaseModel):
 # anomaly score, a clear behavioral signal like this is force-flagged directly too,
 # the same way security tools layer rule-based detections on top of ML scores.
 AUTH_BRUTEFORCE_THRESHOLD = 15
+BEACON_THRESHOLD = 8  # = BEACON_MIN_CONNS; compute_beacon_scores only emits scores for real series
 
 # Risk score at/above which a connection counts as "high-risk" for the alert
 # inbox, /alerts default filter, and outbound webhook notifications.
@@ -236,6 +237,8 @@ def score_rows(df: pd.DataFrame):
         row = df.iloc[i]
         auth_bruteforce_score = float(row.get("auth_bruteforce_score", 0))
         is_bruteforce = bool(auth_bruteforce_score >= AUTH_BRUTEFORCE_THRESHOLD)
+        beacon_score = float(row.get("beacon_score", 0))
+        is_beacon = beacon_score >= BEACON_THRESHOLD
 
         sv_row = shap_values[i]
         top_order = np.argsort(sv_row)[:3]  # ascending -> most negative (most anomalous) first
@@ -277,6 +280,11 @@ def score_rows(df: pd.DataFrame):
                 f"source IP {src_ip} is known to be malicious "
                 f"(threat intel score: {threat_intel['reputation_score']}/100)"
             )
+        if is_beacon:
+            reasons.append(
+                f"beaconing: {int(beacon_score)} connections from {src_ip} to {row.get('_dst_ip', 'the same host')} "
+                f"at near-constant intervals and sizes, a pattern typical of command-and-control check-ins"
+            )
         if is_bruteforce:
             reasons.append(
                 f"possible password brute-force: {int(auth_bruteforce_score)} connection "
@@ -310,11 +318,11 @@ def score_rows(df: pd.DataFrame):
         if waf_result and waf_result.get("block"):
             base_risk = max(base_risk, 90.0)
 
-        risk_i = max(base_risk, 70.0) if is_bruteforce else base_risk
+        risk_i = max(base_risk, 70.0) if (is_bruteforce or is_beacon) else base_risk
 
         alert_data = {
             "risk_score": round(risk_i, 1),
-            "flagged": bool(bool(is_attack[i]) or is_bruteforce or is_known_malicious or (waf_result and waf_result.get("block"))),
+            "flagged": bool(bool(is_attack[i]) or is_bruteforce or is_beacon or is_known_malicious or (waf_result and waf_result.get("block"))),
             "true_label": row.get("label", None),
             "protocol_type": row.get("protocol_type", None),
             "service": row.get("service", None),
@@ -322,6 +330,7 @@ def score_rows(df: pd.DataFrame):
             "src_bytes": float(row.get("src_bytes", 0)),
             "dst_bytes": float(row.get("dst_bytes", 0)),
             "auth_bruteforce_score": auth_bruteforce_score,
+            "beacon_score": beacon_score,
             "threat_intel_score": threat_intel.get("reputation_score", 0),
             "is_known_malicious": is_known_malicious,
             "src_ip": src_ip,
