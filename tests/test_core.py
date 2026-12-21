@@ -90,3 +90,11 @@ def test_beacon_needs_regular_gaps_and_sizes():
     assert compute_beacon_scores(_series([i * 30 for i in range(10)], [50, 4000] * 5)) == {}               # irregular sizes
     assert compute_beacon_scores(_series([i * 0.1 for i in range(50)], [64] * 50)) == {}                    # burst, not a beacon
     assert compute_beacon_scores(_series([i * 30 for i in range(5)], [64] * 5)) == {}                       # too few
+
+
+def test_regular_logins_are_brute_force_not_beacon():
+    from pcap_to_features import compute_beacon_scores
+    series = _series([i * 2.2 for i in range(20)], [64] * 20)
+    for c in series.values():
+        c["dst_port"] = 22
+    assert compute_beacon_scores(series) == {}
